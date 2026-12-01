@@ -6,7 +6,7 @@ client:
   replicas: 1
   image:
     repository: abroor/emart-client
-    tag: e51525a274feb2c8f9d144febf8eecbf9a9fda80
+    tag: 21e46e8e3c8bb944bdbe23e845c120ccf9e0a75a
     pullPolicy: IfNotPresent
   containerPort: 4200
   service:
