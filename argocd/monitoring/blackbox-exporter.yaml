@@ -1,0 +1,44 @@
+# Blackbox exporter: opens https://registan.xyz every 30s, like a real user
+# (DNS -> ALB -> pods), and gives Prometheus "probe_success" (1 = up, 0 = down).
+# This is the SLI for the SLO and the SiteDown alert in kube-prometheus-stack.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blackbox-exporter
+  namespace: argocd
+  finalizers:
+  - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: prometheus-blackbox-exporter
+    targetRevision: 11.20.2
+    helm:
+      releaseName: blackbox
+      valuesObject:
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        serviceMonitor:
+          enabled: true
+          defaults:
+            module: http_2xx
+            interval: 30s
+            scrapeTimeout: 10s
+          targets:
+          # Gives probe_success{target="registan"}
+          - name: registan
+            url: https://registan.xyz
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true

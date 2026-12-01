@@ -25,8 +25,100 @@ spec:
           enabled: false
         kubeProxy:
           enabled: false
+        # Alertmanager: sends firing alerts to Slack. The webhook URL comes from
+        # AWS Secrets Manager (emart/alertmanager) through the ExternalSecret below,
+        # mounted at /etc/alertmanager/secrets/alertmanager-slack/.
         alertmanager:
-          enabled: false
+          enabled: true
+          alertmanagerSpec:
+            secrets:
+            - alertmanager-slack
+            resources:
+              requests:
+                cpu: 10m
+                memory: 64Mi
+              limits:
+                memory: 128Mi
+          config:
+            route:
+              group_by: ['namespace', 'alertname']
+              group_wait: 30s
+              group_interval: 5m
+              repeat_interval: 4h
+              receiver: 'null'
+              routes:
+              # Never sent: the "alerting works" heartbeat, helper alerts, and
+              # control-plane alerts that EKS hides from us (can't fix them anyway)
+              - receiver: 'null'
+                matchers:
+                - alertname =~ "Watchdog|InfoInhibitor|KubeControllerManagerDown|KubeSchedulerDown|KubeProxyDown|etcd.*"
+              # Everything warning or critical goes to Slack; "info" is not sent
+              - receiver: slack
+                matchers:
+                - severity =~ "warning|critical"
+            receivers:
+            - name: 'null'
+            - name: slack
+              slack_configs:
+              - api_url_file: /etc/alertmanager/secrets/alertmanager-slack/webhook-url
+                send_resolved: true
+                title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+                text: |-
+                  {{ range .Alerts }}*{{ .Labels.severity }}*{{ if .Labels.namespace }} ({{ .Labels.namespace }}){{ end }}: {{ .Annotations.summary }}
+                  {{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
+                  {{ end }}
+        # SLO for registan.xyz, measured by the blackbox exporter (blackbox-exporter.yaml).
+        # SLI = share of probes that succeed. SLO = 99.5% over 1 day (Prometheus keeps
+        # only 2 days and the cluster is rebuilt often; production would use 30 days).
+        # Error budget = 0.5% of a day = about 7 minutes of downtime per day.
+        additionalPrometheusRulesMap:
+          emart-slo:
+            groups:
+            - name: emart-slo
+              rules:
+              - record: sli:registan_probe_success:ratio_5m
+                expr: avg_over_time(probe_success{target="registan"}[5m])
+              - record: sli:registan_probe_success:ratio_1h
+                expr: avg_over_time(probe_success{target="registan"}[1h])
+              - record: sli:registan_probe_success:ratio_1d
+                expr: avg_over_time(probe_success{target="registan"}[1d])
+              - alert: SiteDown
+                expr: probe_success{target="registan"} == 0
+                for: 2m
+                labels:
+                  severity: critical
+                annotations:
+                  summary: https://registan.xyz is down
+                  description: The blackbox probe has failed for 2 minutes. Check `kubectl get nodes` and `kubectl get pods -n emart`.
+              - alert: SiteProbeMissing
+                expr: absent(probe_success{target="registan"})
+                for: 10m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: No probe data for registan.xyz
+                  description: The blackbox exporter is not running or Prometheus is not scraping it, so SiteDown cannot fire.
+              # Fast burn: failing so much that, at this rate, the whole day's
+              # budget is gone in under 2 hours (14.4x the allowed 0.5%).
+              - alert: SLOErrorBudgetFastBurn
+                expr: |
+                  (1 - sli:registan_probe_success:ratio_1h) > (14.4 * 0.005)
+                  and
+                  (1 - sli:registan_probe_success:ratio_5m) > (14.4 * 0.005)
+                for: 2m
+                labels:
+                  severity: critical
+                annotations:
+                  summary: registan.xyz is burning its error budget fast
+                  description: More than 7.2% of probes failed in the last hour and the last 5 minutes.
+              - alert: SLOBreached
+                expr: sli:registan_probe_success:ratio_1d < 0.995
+                for: 5m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: registan.xyz is below its 99.5% SLO for the last day
+                  description: The error budget for the last 24 hours is used up.
         prometheus:
           prometheusSpec:
             retention: 2d
@@ -44,11 +136,6 @@ spec:
             existingSecret: grafana-admin
             userKey: admin-user
             passwordKey: admin-password
-          # Alertmanager is turned off above, so don't add it as a data source
-          sidecar:
-            datasources:
-              alertmanager:
-                enabled: false
           additionalDataSources:
           - name: Loki
             type: loki
@@ -109,6 +196,68 @@ spec:
               remoteRef:
                 key: emart/grafana
                 property: password
+        - apiVersion: external-secrets.io/v1
+          kind: ExternalSecret
+          metadata:
+            name: alertmanager-slack
+          spec:
+            refreshInterval: 1h
+            secretStoreRef:
+              kind: SecretStore
+              name: aws-secrets-manager
+            target:
+              name: alertmanager-slack
+              creationPolicy: Owner
+            data:
+            - secretKey: webhook-url
+              remoteRef:
+                key: emart/alertmanager
+                property: slack_webhook_url
+        # Grafana dashboard "emart / SLO"; the Grafana sidecar loads any
+        # ConfigMap with the label grafana_dashboard: "1"
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: emart-slo-dashboard
+            labels:
+              grafana_dashboard: "1"
+          data:
+            emart-slo.json: |
+              {
+                "title": "emart / SLO",
+                "uid": "emart-slo",
+                "time": {"from": "now-24h", "to": "now"},
+                "refresh": "1m",
+                "panels": [
+                  {"type": "stat", "title": "Availability, last 24h (SLO 99.5%)",
+                   "gridPos": {"x": 0, "y": 0, "w": 8, "h": 6},
+                   "datasource": {"type": "prometheus", "uid": "prometheus"},
+                   "targets": [{"expr": "sli:registan_probe_success:ratio_1d"}],
+                   "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 2,
+                     "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 0.995}]}}}},
+                  {"type": "stat", "title": "Error budget left, last 24h",
+                   "gridPos": {"x": 8, "y": 0, "w": 8, "h": 6},
+                   "datasource": {"type": "prometheus", "uid": "prometheus"},
+                   "targets": [{"expr": "clamp_min((sli:registan_probe_success:ratio_1d - 0.995) / 0.005, 0)"}],
+                   "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 0,
+                     "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "orange", "value": 0.25}, {"color": "green", "value": 0.5}]}}}},
+                  {"type": "stat", "title": "Site up now",
+                   "gridPos": {"x": 16, "y": 0, "w": 8, "h": 6},
+                   "datasource": {"type": "prometheus", "uid": "prometheus"},
+                   "targets": [{"expr": "probe_success{target=\"registan\"}"}],
+                   "fieldConfig": {"defaults": {
+                     "mappings": [{"type": "value", "options": {"0": {"text": "DOWN", "color": "red"}, "1": {"text": "UP", "color": "green"}}}]}}},
+                  {"type": "timeseries", "title": "Probe success (1 = up)",
+                   "gridPos": {"x": 0, "y": 6, "w": 12, "h": 8},
+                   "datasource": {"type": "prometheus", "uid": "prometheus"},
+                   "targets": [{"expr": "probe_success{target=\"registan\"}", "legendFormat": "registan.xyz"}]},
+                  {"type": "timeseries", "title": "Response time",
+                   "gridPos": {"x": 12, "y": 6, "w": 12, "h": 8},
+                   "datasource": {"type": "prometheus", "uid": "prometheus"},
+                   "targets": [{"expr": "probe_duration_seconds{target=\"registan\"}", "legendFormat": "registan.xyz"}],
+                   "fieldConfig": {"defaults": {"unit": "s"}}}
+                ]
+              }
   destination:
     server: https://kubernetes.default.svc
     namespace: monitoring
